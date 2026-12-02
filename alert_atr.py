@@ -107,35 +107,36 @@ def _alert_once(marker, title, desp, today):
 
 
 def fetch_index():
-    """主源（新浪系）+ 备用源（东财系），均走 ak_compat 兼容层。
+    """新浪 + 东财双源候选，取「末行日期更新」的那个（同日优先新浪）。
 
-    兼容层内部已含「akshare 新名 -> akshare 旧名 -> HTTP 直连」三级兜底，
-    这里只保留业务级重试，返回统一列 date/Open/High/Low/Close。
+    2026-12-02 实测：15:13（收盘后 13 分钟）新浪日线末行仍停在 12-01，东财/腾讯已是 12-02。
+    如果只认新浪，盘后跑拿到的永远是昨天的 K 线 —— 要么信号滞后一天，要么因幂等键
+    「昨天已处理」而直接跳过（这正是 12-01 卖出信号漏推的另一半原因）。
+    所以按数据新鲜度选源，而不是固定主备顺序。
     """
-    last_err = None
-    for attempt in range(3):
-        try:
-            df, src = index_daily_sina(SYMBOL)
-            if df is not None and len(df) > ATR_N + 5:
-                print(f"[fetch] 主源成功（{src}），{len(df)} 行")
-                return df
-            last_err = "主源行数不足(%d)" % (0 if df is None else len(df))
-        except Exception as e:
-            last_err = e
-            print(f"[fetch] 主源 attempt {attempt + 1}/3 失败: {e}")
-            time.sleep(5)
+    best = None      # (末行日期, 同日优先级, df, 来源描述)
+    errs = []
+    for fn, sym, prio, tag in ((index_daily_sina, SYMBOL, 1, '新浪'),
+                               (index_daily_em, EM_SYMBOL, 0, '东财')):
+        for attempt in range(2):
+            try:
+                df, src = fn(sym)
+                if df is not None and len(df) > ATR_N + 5:
+                    dmax = pd.to_datetime(df['date']).max()
+                    if best is None or (dmax, prio) > (best[0], best[1]):
+                        best = (dmax, prio, df, f'{tag}/{src}')
+                    break
+                errs.append(f'{tag} 行数不足({0 if df is None else len(df)})')
+                break
+            except Exception as e:
+                errs.append(f'{tag}: {e}')
+                print(f"[fetch] {tag} attempt {attempt + 1}/2 失败: {e}")
+                time.sleep(2)
 
-    # 备用源：东财历史日线（同样走兼容层，覆盖「新浪整体不可用」）
-    try:
-        df, src = index_daily_em(EM_SYMBOL)
-        if df is not None and len(df) > ATR_N + 5:
-            print(f"[fetch] 备用源成功（{src}），{len(df)} 行")
-            return df
-        last_err = f"{last_err}；备用源行数不足"
-    except Exception as e:
-        print(f"[fetch] 备用源也失败: {e}")
-        last_err = f"{last_err}；备用源: {e}"
-    raise RuntimeError(f"指数数据拉取失败（akshare {client_version()}）: {last_err}")
+    if best is None:
+        raise RuntimeError(f"指数数据拉取失败（akshare {client_version()}）: " + '; '.join(errs))
+    print(f"[fetch] 采用 {best[3]}，{len(best[2])} 行，末行 {best[0]:%Y-%m-%d}")
+    return best[2]
 
 
 def wilder_atr(high, low, close, n):
