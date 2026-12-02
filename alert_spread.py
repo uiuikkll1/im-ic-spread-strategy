@@ -34,11 +34,19 @@ from spread_hold_lib import contract_last_trade_day
 SERVERCHAN_KEY = os.environ.get("SERVERCHAN_KEY", "")
 STATE_FILE = "spread_state.json"
 STALE_TD = 5     # 面板末行距运行日超过 5 个交易日即视为数据滞后，发告警
+# M7：股指期货 15:00 收盘，留 10 分钟给数据源落定。此前的当日K线一律视为盘中快照。
+CLOSE_SETTLE = dt.time(15, 10)
+
+
+def is_intraday_snapshot(last_date, now=None):
+    """面板末行是「今天」但还没到收盘落定时间 → 拉到的是当日未完成 bar，不能用来判开平仓。"""
+    now = now or dt.datetime.now()
+    return last_date == now.date() and now.time() < CLOSE_SETTLE
 
 # 真实交易日历 + 换月缓冲统一从 trade_calendar 取，与实操页 / 回测共用同一套，
 # 根除「周一到周五」(weekday<5) 口径分裂（H2 统一）。
 from trade_calendar import (ROLL_BUF, is_trade_day, trading_days_between,
-                            load_trade_calendar, calendar_ok)
+                            load_trade_calendar, calendar_ok, is_exec_day_past)
 
 
 class StateCorrupt(Exception):
@@ -239,6 +247,12 @@ def run_core():
             d += dt.timedelta(days=1)
         in_roll = cnt <= ROLL_BUF
 
+        # M7：面板末行是今天但还没收盘落定 → 这是盘中快照，跳过该品种且不标记数据日
+        if is_intraday_snapshot(qday):
+            print(f"{prod}: 面板末行 {qdate} 为当日盘中快照（现在 {dt.datetime.now():%H:%M} < "
+                  f"{CLOSE_SETTLE:%H:%M}），跳过，等收盘后再跑")
+            continue
+
         # 数据新鲜度：面板末行距运行日超过阈值交易日 → 告警（否则数据源一挂就无声死掉）
         tdiff = trading_days_between(qdate, gen_date)
         if tdiff > STALE_TD:
@@ -295,6 +309,10 @@ def run_core():
 
     if parts:
         desp = f"生成日期：{gen_date}\n\n" + "\n\n".join(parts)
+        # C1：信号延迟到「次日开盘」之后才送达时，必须标注，别让用户照着已过期的时点操作
+        if any(is_exec_day_past(dt.date.fromisoformat(q)) for q in evaluated.values()):
+            desp += ("\n\n⚠️ 推送延迟：上述操作原定于数据日的下一交易日 09:30 开盘执行，该时点已过。"
+                     "若尚未执行，请按当前价自行判断再操作。")
         ok = push_wechat("IM/IC 跨期展期 明日操作", desp)
         if ok:
             # 只有推送成功才写新状态 + 标记各品种已处理数据日
@@ -328,16 +346,16 @@ def main():
     except Exception as e:
         err = f"IM/IC 信号系统异常：{e}"
         print(err)
+        # C3：状态读不出来时绝不回写默认值 —— 那会把 IM/IC 持仓、合约记录、幂等键全部抹掉，
+        # 之后该平不平、该开重复开。宁可这次不记录，也不覆盖原文件。
         try:
             st = json.load(open(STATE_FILE, "r", encoding="utf-8"))
         except Exception:
-            st = {}
+            print("状态文件不可读，跳过告警去重写入（不覆盖原文件，避免持仓被清空）")
+            return
         today = dt.date.today().isoformat()
-        if st.get("alerted_date") != today:
-            try:
-                push_wechat("⚠️ IM/IC 信号系统异常", err)
-            except Exception:
-                pass
+        # 只有推送成功才写去重键，避免当天告警因推送失败而静默丢失
+        if st.get("alerted_date") != today and push_wechat("⚠️ IM/IC 信号系统异常", err):
             st["alerted_date"] = today
             save_state(st)   # M6：原子写，且不改持仓状态（异常后下次继续重试）
         # 不标记 processed_key → 下次运行继续重试

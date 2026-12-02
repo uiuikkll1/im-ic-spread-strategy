@@ -2,9 +2,11 @@ name: IM-IC Spread WeChat Alert
 
 on:
   schedule:
-    # 双 cron 兜底：00:00 + 01:00 北京时间各跑一次，单次被跳过另一次能补上
-    # 延后到 deploy(23:00 北京时间重建数据) 之后，避免两 workflow 同时狂拉新浪被限流
-    - cron: '0 16,17 * * *'      # 16:00/17:00 UTC = 00:00/01:00 北京时间
+    # 同 alert_atr：对抗 GitHub schedule 延迟/跳过，从「双 cron」改成每 2 小时一次。
+    # UTC 13-23/2 = 北京 21:00/23:00/01:00/03:00/05:00/07:00，落在收盘后到次日开盘前。
+    # 不挂全天是因为该任务每次要拉 IM/IC 全合约数据，高频容易被新浪限流；
+    # 幂等按数据日 + 盘中快照守卫兜底，多跑无害。
+    - cron: '0 13-23/2 * * *'
   workflow_dispatch:
 
 concurrency:
@@ -17,6 +19,9 @@ permissions:
 jobs:
   alert:
     runs-on: ubuntu-latest
+    # M5：限死超时，避免 pip/行情请求挂住时长期霸占 concurrency 组、堵死后续定时点。
+    # 该任务要拉 IM/IC 全合约数据，比 ATR 重，给 15 分钟。
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -50,10 +55,19 @@ jobs:
           git config user.name "github-actions[bot]"
           git checkout -- '*.parquet' || true
           git add spread_state.json
+          # C2：同 alert_atr，损坏告警的每日去重标记必须一起提交，否则加密 cron 后会重复告警烧配额
+          if [ -f spread_state.json.corrupt ]; then git add spread_state.json.corrupt; fi
           git diff --cached --quiet || git commit -m "chore: persist IM/IC alert state [skip ci]"
+          ok=0
           for i in 1 2 3; do
             if git pull --rebase origin main && git push origin HEAD:main; then
-              echo "状态已写回仓库"; break
+              echo "状态已写回仓库"; ok=1; break
             fi
+            git rebase --abort 2>/dev/null || true
             echo "第 $i 次推送失败，重试..."; sleep 8
           done
+          # M4：回写失败必须让 job 变红，否则幂等键没落盘、下次会把同一信号再推一遍
+          if [ "$ok" != "1" ]; then
+            echo "::error::状态回写失败，幂等键未持久化，下次运行可能重复推送"
+            exit 1
+          fi

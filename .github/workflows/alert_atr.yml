@@ -2,8 +2,12 @@ name: ATR Strategy WeChat Alert
 
 on:
   schedule:
-    # 双 cron 兜底：19:00 + 20:00 北京时间各跑一次，单次被跳过另一次能补上
-    - cron: '0 11,12 * * *'      # 11:00/12:00 UTC = 19:00/20:00 北京时间
+    # 2026-12-01 事故：本应 19:00 推送的卖出信号，两个定时点全部被 GitHub 跳过（长期延迟 7~13 小时，
+    # 且当天一次都没跑），导致漏推。免费 runner 的 schedule 不保证准时，只能靠加密频次对冲。
+    # 每 2 小时一次（12 次/天）。脚本侧有两道保证，多跑无副作用：
+    #   ① 按「数据日」幂等 → 同一根K线只推一次；
+    #   ② 盘中快照守卫 → 收盘落定前不拿未完成 bar 出信号。
+    - cron: '0 */2 * * *'
   workflow_dispatch:           # 允许在 Actions 页面手动触发测试
 
 concurrency:
@@ -16,6 +20,9 @@ permissions:
 jobs:
   alert:
     runs-on: ubuntu-latest
+    # M5：默认单 job 上限 6 小时。pip/行情请求一旦挂住会长期霸占 concurrency 组，
+    # 把当天后续定时点全部堵死 —— 正是这次漏推的失效形态。限死 10 分钟。
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -46,10 +53,22 @@ jobs:
           git config user.name "github-actions[bot]"
           git checkout -- '*.parquet' || true
           git add atr_state.json
+          # C2：状态损坏时 _alert_once 会写 atr_state.json.corrupt 做每日去重。
+          # 该文件不提交的话，每次全新 checkout 都会丢失，cron 加密到 12 次/天后
+          # 会一天重复告警 12 次，把 Server酱 免费额度（5 条/天）烧光，正常信号反而发不出。
+          if [ -f atr_state.json.corrupt ]; then git add atr_state.json.corrupt; fi
           git diff --cached --quiet || git commit -m "chore: persist ATR alert state [skip ci]"
+          ok=0
           for i in 1 2 3; do
             if git pull --rebase origin main && git push origin HEAD:main; then
-              echo "状态已写回仓库"; break
+              echo "状态已写回仓库"; ok=1; break
             fi
+            # 冲突时 rebase 会停在中间，不 abort 的话后面两次 pull 会立刻失败、等于只有一次机会
+            git rebase --abort 2>/dev/null || true
             echo "第 $i 次推送失败，重试..."; sleep 8
           done
+          # M4：回写失败必须让 job 变红。否则 processed_key 没落盘，下次 cron 会把同一信号再推一遍
+          if [ "$ok" != "1" ]; then
+            echo "::error::状态回写失败，幂等键未持久化，下次运行可能重复推送"
+            exit 1
+          fi

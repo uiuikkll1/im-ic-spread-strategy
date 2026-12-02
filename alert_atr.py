@@ -42,8 +42,24 @@ STATE_FILE = "atr_state.json"
 
 SERVERCHAN_KEY = os.environ.get("SERVERCHAN_KEY", "")
 STALE_TD = 5     # 最新行情距今日超过 5 个交易日即视为数据滞后，发告警
+# M7：A股 15:00 收盘，留 10 分钟给数据源落定。此前的当日K线一律视为盘中快照。
+CLOSE_SETTLE = dt.time(15, 10)
+
+
+def is_intraday_snapshot(last_date, now=None):
+    """最新K线是「今天」但还没到收盘落定时间 → 这是盘中未完成 bar，不能用来出信号。
+
+    主源新浪日线盘中通常只给到上一交易日（安全）；但备用源东财会返回当日未收盘快照
+    （2026-12-02 14:40 实测：东财已给 6283.64，新浪仍停在 12-01），必须拦住。
+    """
+    now = now or dt.datetime.now()
+    return last_date == now.date() and now.time() < CLOSE_SETTLE
+
+
 # ATR 侧数据滞后判断也用统一真实交易日历（与 IM/IC 推送一致）
-from trade_calendar import trading_days_between, calendar_ok, calendar_source
+# is_exec_day_past：判断「次日开盘」执行时点是否已过（推送延迟时改文案），两脚本共用一份
+from trade_calendar import (trading_days_between, calendar_ok, calendar_source,
+                            is_exec_day_past)
 
 
 class StateCorrupt(Exception):
@@ -214,6 +230,15 @@ def run_core():
 
     d_str = f"{d:%Y-%m-%d}"
 
+    # M7：盘中快照守卫（2026-12-02 加）
+    # 主源新浪日线盘中只给到上一交易日（安全），但备用源东财会返回「当日未收盘的盘中快照」，
+    # 用它算信号等于拿半截K线判买卖。此时直接跳过、不标记 processed_key，等收盘后那次 cron 再评估。
+    if is_intraday_snapshot(d.date()):
+        now = dt.datetime.now()
+        print(f"最新K线 {d_str} 为当日盘中快照（现在 {now:%H:%M}，收盘落定 {CLOSE_SETTLE:%H:%M} 之前），"
+              f"跳过本次评估，不标记已处理，等收盘后再跑")
+        return
+
     # M2：真实日历降级告警 —— 只有「akshare / XSHG / 内置表」三级全废才算降级
     if not calendar_ok():
         today = dt.date.today().isoformat()
@@ -264,6 +289,10 @@ def run_core():
         # 否则：持仓中未触发卖出，不推（不打扰）
 
     if msg:
+        # C1：推送延迟到「次日开盘之后」才送达时，加显式标注，避免用户照「次日开盘」操作
+        if is_exec_day_past(d.date()):
+            msg += (f"\n\n⚠️ 推送延迟：数据日为 {d_str}，原定执行时点（下一交易日 09:30 开盘）已过。"
+                    f"若尚未执行，请按当前价自行判断再操作。")
         ok = push_wechat("ATR突破策略信号", msg)
         if ok:
             # 只有推送成功才写新状态 + 标记已处理（数据日）
@@ -288,19 +317,18 @@ def main():
     except Exception as e:
         err = f"ATR 信号系统异常：{e}"
         print(err)
+        # C3：状态读不出来时绝不回写默认值 —— 那会把真实持仓抹成空仓，
+        # 之后该卖不卖（本系统最致命的漏推形态）。宁可这次不记录，也不覆盖原文件。
         try:
             st = json.load(open(STATE_FILE, "r", encoding="utf-8"))
         except Exception:
-            st = {"holding": 0, "processed_key": ""}
+            print("状态文件不可读，跳过告警去重写入（不覆盖原文件，避免持仓被清零）")
+            return
         today = dt.date.today().isoformat()
-        if st.get("alerted_date") != today:
-            try:
-                push_wechat("⚠️ ATR 信号系统异常", err)
-            except Exception:
-                pass
+        # 只有推送成功才写去重键，否则当天告警会因推送失败而静默丢失
+        if st.get("alerted_date") != today and push_wechat("⚠️ ATR 信号系统异常", err):
             st["alerted_date"] = today
-            json.dump(st, open(STATE_FILE, "w", encoding="utf-8"),
-                      ensure_ascii=False, indent=2)
+            save_state(st)
         # 不标记 processed_key → 下次运行继续重试
 
 

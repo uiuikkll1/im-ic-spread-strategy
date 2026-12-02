@@ -276,6 +276,34 @@ def trading_days_between(start_iso, end_iso):
     return cnt
 
 
+def next_trade_day(d):
+    """下一个交易日（d 之后的第一个交易日）。"""
+    d = d + dt.timedelta(days=1)
+    for _ in range(30):
+        if is_trade_day(d):
+            return d
+        d += dt.timedelta(days=1)
+    return d
+
+
+def is_exec_day_past(signal_date, now=None):
+    """信号日 signal_date 对应的「次日开盘 09:30」执行时点是否已经过去。
+
+    正常节奏是 T 日收盘后当晚推送、T+1 开盘执行。但 GitHub schedule 会延迟 7~13 小时
+    （2026-12-01 曾整点跳过一次），信号可能迟到到 T+1 盘中甚至收盘后才送达。
+    迟到的信号若仍写「次日开盘」，会直接把用户带偏，所以推送文案要据此加显式标注。
+
+    供 alert_atr.py / alert_spread.py 共用，避免两处各写一份、阈值漂移。
+    """
+    now = now or dt.datetime.now()
+    nxt = next_trade_day(signal_date)
+    if nxt < now.date():
+        return True
+    if nxt == now.date() and now.time() >= dt.time(9, 30):
+        return True
+    return False
+
+
 def trading_days_to_last(contract_code, as_of_iso):
     """合约距到期还有几个交易日（含到期日，从 as_of 次日数起）。contract_code 如 'IM2608'。"""
     from spread_hold_lib import contract_last_trade_day
