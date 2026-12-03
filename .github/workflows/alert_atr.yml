@@ -43,7 +43,10 @@ jobs:
 
       - name: Run ATR alert (push to WeChat)
         env:
-          WXPUSHER_SPT: ${{ secrets.WXPUSHER_SPT }}
+          WX_APPID: ${{ secrets.WX_APPID }}
+          WX_SECRET: ${{ secrets.WX_SECRET }}
+          WX_TEMPLATE_ID: ${{ secrets.WX_TEMPLATE_ID }}
+          WX_OPENID: ${{ secrets.WX_OPENID }}
           PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
           SERVERCHAN_KEY: ${{ secrets.SERVERCHAN_KEY }}
           TZ: 'Asia/Shanghai'
