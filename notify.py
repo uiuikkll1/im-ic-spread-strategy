@@ -38,8 +38,8 @@ _WX_TOKEN = {}
 
 # 微信模板消息单字段上限 200 字符（超限 errcode 45002），留 10 字余量
 WX_MAX_FIELD = 190
-
-
+# 微信聊天窗口里一行大约能显示 20 个中文字，超过就折行/省略
+WX_MAX_LINE = 22
 def _clip(text, limit=WX_MAX_FIELD):
     """超长裁剪兜底。真正该做的是在生成侧把文案压短，这里只是最后一道保险，
     避免「某天文案偏长就天天 45002、天天降级到备用通道」这种慢性故障。"""
@@ -59,15 +59,24 @@ def _classify_exc(e):
       若判 FAIL 会重复推送 → 判 UNKNOWN。
     """
     if isinstance(e, requests.exceptions.ReadTimeout):
-        return UNKNOWN
+        return UNKNOWN      # 请求已发出、只是等响应超时
     if isinstance(e, requests.exceptions.ConnectTimeout):
-        return FAIL
+        return FAIL         # 连接都没建立，消息必然没发出
     if isinstance(e, requests.exceptions.ConnectionError):
         s = str(e).lower()
-        if ("remote end closed" in s or "connection aborted" in s
-                or "remotedisconnected" in s):
-            return UNKNOWN
-        return FAIL   # DNS 失败 / 连接被拒：请求没发出去
+        # 白名单：只有「连接根本没建立」才确定没发出。
+        # 用黑名单（只挑 remote end closed）会漏掉 SSLError/SSLEOFError、
+        # ProtocolError('Response ended prematurely') 这类「响应读到一半断」的异常，
+        # 把它们当 FAIL 会重复推送。
+        if ("failed to establish a new connection" in s
+                or "newconnectionerror" in s
+                or "nameresolutionerror" in s
+                or "name or service not known" in s
+                or "nodename nor servname" in s
+                or "getaddrinfo failed" in s
+                or "connection refused" in s):
+            return FAIL
+        return UNKNOWN
     return UNKNOWN   # 其余异常保守处理：宁可下个定时点重试，也不重复推送
 
 
@@ -99,17 +108,19 @@ def _wx_access_token(appid, secret):
     return tok
 
 
-def _push_wxtpl(title, desp):
+def _push_wxtpl(title, body_lines):
     """微信测试号模板消息：errcode=0 才算成功。
 
-    模板内容需为：
+    模板内容（测试号里手工建）：
         标题：{{title.DATA}}
         内容：{{content.DATA}}
 
-    两个约束（2026-12-03 实测）：
-    1) data 值里的 \\n 会被丢掉，只显示第一行 —— 所以正文必须是单行，用「｜」分隔；
-    2) 单字段上限 200 字符，超过返回 errcode 45002 —— 超了不仅发不出，
-       还会因为判 FAIL 而天天降级到备用通道，故此处做截断兜底并打 warning。
+    2026-12-03 实测结论：
+    - 单字段在聊天窗口可见约 40 个中文字，超过部分被省略号盖住且点不开，
+      所以正文压成一行、控制在 30 字内（多行传进来会用「｜」合并）；
+    - 字段值里的 \\n 会被丢掉，多行必须靠模板里的多个变量，但测试号对自定义
+      变量名的识别不稳定（曾出现接口成功、客户端渲染空白），故不采用多行方案；
+    - 单字段硬上限 200 字符（errcode 45002），超了整条发不出。
     """
     appid = os.environ.get("WX_APPID", "").strip()
     secret = os.environ.get("WX_SECRET", "").strip()
@@ -119,13 +130,14 @@ def _push_wxtpl(title, desp):
         print("[push] 未完整配置 WX_APPID/WX_SECRET/WX_TEMPLATE_ID/WX_OPENID")
         return SKIP
 
-    title = _clip(title)
-    desp = _clip(desp)
+    desp = "｜".join(str(x) for x in body_lines if str(x).strip())
+    if len(desp) > WX_MAX_LINE:
+        print(f"::warning::正文 {len(desp)} 字超过微信可见宽度约 {WX_MAX_LINE} 字，末尾会被省略：{desp}")
+    data = {"title": {"value": _clip(title)},
+            "content": {"value": _clip(desp)}}
 
     for attempt in (1, 2):
         # 取 token 单独 try：这一阶段失败说明消息一定没发出去，属于可安全降级的 FAIL。
-        # （独立审查 C1：原先与发送混在同一个 try 里，被归为「结果未知」，
-        #  导致 token 一坏就永远不走兜底，模板消息一次都不会尝试。）
         try:
             tok = _wx_access_token(appid, secret)
         except Exception as e:
@@ -136,9 +148,7 @@ def _push_wxtpl(title, desp):
             r = requests.post(
                 "https://api.weixin.qq.com/cgi-bin/message/template/send",
                 params={"access_token": tok},
-                json={"touser": touser, "template_id": tpl,
-                      "data": {"title": {"value": title},
-                               "content": {"value": desp}}},
+                json={"touser": touser, "template_id": tpl, "data": data},
                 timeout=15,
             )
         except Exception as e:
@@ -153,32 +163,33 @@ def _push_wxtpl(title, desp):
             return st
 
         try:
-            data = r.json()
+            resp = r.json()
         except Exception as e:
             print(f"[push] 微信返回不是合法 JSON（结果未知）: {e}")
             return UNKNOWN
-        if not isinstance(data, dict):
-            print(f"[push] 微信返回结构异常（结果未知）: {type(data)}")
+        if not isinstance(resp, dict):
+            print(f"[push] 微信返回结构异常（结果未知）: {type(resp)}")
             return UNKNOWN
 
-        code = data.get("errcode")
+        code = resp.get("errcode")
         if str(code) == "0":
             print("[push] 微信模板消息成功")
             return OK
-        # 40001/42001：token 失效，清缓存重取一次再试
+        # 40001/42001/40014：token 失效，清缓存重取一次再试
         if str(code) in ("40001", "42001", "40014") and attempt == 1:
             print(f"[push] token 失效（errcode={code}），重取后重试")
             _WX_TOKEN.pop((appid, secret), None)
             continue
-        print(f"[push] 微信模板消息失败：errcode={code} errmsg={data.get('errmsg')}")
+        print(f"[push] 微信模板消息失败：errcode={code} errmsg={resp.get('errmsg')}")
         return FAIL
 
     return FAIL
 
 
-def _push_pushplus(title, desp):
+def _push_pushplus(title, body_lines):
     """PushPlus：业务 code=200 才算成功。template 必须显式指定 txt，
     默认模板是 html，正文里的 \\n 不会换行。"""
+    desp = "\n".join(body_lines)
     token = os.environ.get("PUSHPLUS_TOKEN", "").strip()
     if not token:
         print("[push] 未配置 PUSHPLUS_TOKEN")
@@ -211,8 +222,9 @@ def _push_pushplus(title, desp):
     return FAIL
 
 
-def _push_serverchan(title, desp):
+def _push_serverchan(title, body_lines):
     """Server酱：业务 code=0 才算成功。"""
+    desp = "\n".join(body_lines)
     key = os.environ.get("SERVERCHAN_KEY", "").strip()
     if not key:
         print("[push] 未配置 SERVERCHAN_KEY")
@@ -253,17 +265,22 @@ _CHAIN = [
 ]
 
 
-def push_wechat(title, desp):
+def push_wechat(title, body):
     """按优先级尝试已配置的通道，任一成功即 True。
+
+    body 可以是单行字符串，也可以是字符串列表：
+      - 微信模板消息按「一行一个字段」渲染，传列表才能显示多行；
+      - PushPlus / Server酱 会用 \\n 把各行拼起来。
 
     「第一个已配置的通道」视为主通道，之后的都算备用（标题加前缀 + warning）。
     """
+    body_lines = [body] if isinstance(body, str) else [str(x) for x in body]
     _LAST["channel"], _LAST["fallback"] = "", False
     is_primary = True      # 还没遇到任何「已配置且尝试过」的通道
     tried = []
 
     for name, fn in _CHAIN:
-        status = fn(title if is_primary else f"[备用通道] {title}", desp)
+        status = fn(title if is_primary else f"[备用通道] {title}", body_lines)
 
         if status == SKIP:
             continue                     # 未配置，不参与，也不改变主/备身份

@@ -102,7 +102,9 @@ def _alert_once(marker, title, desp, today):
     try:
         if os.path.exists(marker) and open(marker, "r", encoding="utf-8").read().strip() == today:
             return
-        if push_wechat(title, desp):
+        # 微信模板消息一行一个字段，多行文案要按行拆开传，否则换行会被丢掉
+        lines = desp if isinstance(desp, list) else str(desp).splitlines()
+        if push_wechat(title, lines):
             with open(marker, "w", encoding="utf-8") as f:
                 f.write(today)
     except Exception:
@@ -201,7 +203,8 @@ def run_core():
         print(err)
         today = dt.date.today().isoformat()
         if st.get("data_alerted_date") != today:
-            if push_wechat("⚠️ ATR 数据缺失告警", err):
+            # 告警文案同样受「一行约 20 字」限制，只留最短的可行动信息
+            if push_wechat("ATR 数据缺失", f"拉取失败：{str(e)[:28]}"):
                 st["data_alerted_date"] = today
                 save_state(st)
             else:
@@ -223,9 +226,7 @@ def run_core():
     if not calendar_ok():
         today = dt.date.today().isoformat()
         if st.get("cal_alerted_date") != today:
-            if push_wechat("⚠️ 交易日历降级告警",
-                           "真实交易日历全部来源失败（akshare 新浪 / XSHG 离线日历 / 内置节假日表），"
-                           "数据滞后计数已回退为周一到周五近似，请检查依赖环境"):
+            if push_wechat("交易日历降级", "三级来源全失效，滞后计数回退为工作日近似"):
                 st["cal_alerted_date"] = today
                 save_state(st)
             else:
@@ -238,9 +239,7 @@ def run_core():
     if tdiff > STALE_TD:
         today = dt.date.today().isoformat()
         if st.get("stale_alerted_date") != today:
-            if push_wechat("⚠️ ATR 数据滞后告警",
-                           f"ATR 最新行情为 {d_str}，距今日已 {tdiff} 个交易日（阈值 {STALE_TD}），"
-                           f"信号可能基于旧数据，请检查数据源"):
+            if push_wechat("ATR 数据滞后", f"最新 {d_str} 距今日 {tdiff} 日，信号可能失真"):
                 st["stale_alerted_date"] = today
                 save_state(st)
             else:
@@ -263,14 +262,14 @@ def run_core():
 
     if holding == 0:                       # 当前空仓
         if buy_trig:
-            title = f"ATR 买入 {d_str}"
-            msg = f"收盘 {c:.2f} 破上轨 {up:.2f}｜{act}买"
+            title = f"ATR 买入信号 {d_str} {act}"
+            msg = f"收盘 {c:.2f} 破上轨 {up:.2f}"
             new_state = 1
         # 否则：空仓未突破，不推
     else:                                  # 当前持仓
         if sell_trig:
-            title = f"ATR 卖出 {d_str}"
-            msg = f"收盘 {c:.2f} 破 MA{MA_N} {m:.2f}｜{act}卖"
+            title = f"ATR 卖出信号 {d_str} {act}"
+            msg = f"收盘 {c:.2f} 破 MA{MA_N} {m:.2f}"
             new_state = 0
         # 否则：持仓中未触发卖出，不推（不打扰）
 
@@ -295,7 +294,7 @@ def run_core():
         # 收不到就说明链路断了，可以立刻察觉。去重直接复用 processed_key（同一天只发一次）。
         beat_ok = push_wechat(
             f"ATR 巡检 {d_str} 无信号",
-            f"{c:.2f}｜MA{MA_N} {m:.2f}｜{'持仓中' if holding else '空仓'}｜无需操作"
+            f"{c:.2f}｜MA{MA_N} {m:.2f}｜{'持仓中' if holding else '空仓'}无需操作"
         )
         if beat_ok:
             st["processed_key"] = d_str
@@ -327,7 +326,7 @@ def main():
             return
         today = dt.date.today().isoformat()
         # 只有推送成功才写去重键，否则当天告警会因推送失败而静默丢失
-        if st.get("alerted_date") != today and push_wechat("⚠️ ATR 信号系统异常", err):
+        if st.get("alerted_date") != today and push_wechat("ATR 系统异常", f"运行失败：{str(e)[:36]}"):
             st["alerted_date"] = today
             save_state(st)
         # 不标记 processed_key → 下次运行继续重试

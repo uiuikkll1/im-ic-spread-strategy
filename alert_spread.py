@@ -46,6 +46,16 @@ def is_intraday_snapshot(last_date, now=None):
     now = now or dt.datetime.now()
     return last_date == now.date() and now.time() < CLOSE_SETTLE
 
+
+def _c4(c):
+    """合约号取后 4 位用于短文案（IM2612 -> 2612）。
+
+    独立审查 L1：直接切片遇 'IM26' / 'IM2612 ' / NaN 会静默输出垃圾
+    （'IM26' / '612 ' / 'nan'），这里做长度校验，异常值标上「?」让问题显形。
+    """
+    s = str(c).strip()
+    return s[-4:] if len(s) >= 4 else f"?{s}"
+
 # 真实交易日历 + 换月缓冲统一从 trade_calendar 取，与实操页 / 回测共用同一套，
 # 根除「周一到周五」(weekday<5) 口径分裂（H2 统一）。
 from trade_calendar import (ROLL_BUF, is_trade_day, trading_days_between,
@@ -96,7 +106,9 @@ def _alert_once(marker, title, desp, today):
     try:
         if os.path.exists(marker) and open(marker, "r", encoding="utf-8").read().strip() == today:
             return
-        if push_wechat(title, desp):
+        # 微信模板消息一行一个字段，多行文案要按行拆开传，否则换行会被丢掉
+        lines = desp if isinstance(desp, list) else str(desp).splitlines()
+        if push_wechat(title, lines):
             with open(marker, "w", encoding="utf-8") as f:
                 f.write(today)
     except Exception:
@@ -164,10 +176,7 @@ def run_core():
     #     否则换月倒计时失真会导致提前/延后换月，比不推更危险。
     if not calendar_ok():
         if state.get("cal_alerted_date") != gen_date:
-            ok = push_wechat("⚠️ 交易日历降级告警",
-                             "真实交易日历全部来源失败（akshare 新浪 / XSHG 离线日历 / 内置节假日表），"
-                             "换月/持仓倒计时已回退为周一到周五近似（不剔除法定假日），"
-                             "换月窗口判断可能失真，请检查依赖环境")
+            ok = push_wechat("交易日历降级", "三级来源全失效，换月窗口判断可能失真")
             if ok:
                 state["cal_alerted_date"] = gen_date
             else:
@@ -188,8 +197,7 @@ def run_core():
     # 数据缺失告警（每日最多一次）：某个品种数据坏了，用户至少知道，不会静默丢信号
     # 注意：推送失败则不写去重键 → 下次重试（与主信号同样严格，避免告警静默丢失）
     if failed and state.get("broken_alerted_date") != gen_date:
-        ok = push_wechat("⚠️ IM/IC 数据缺失告警",
-                         f"{'、'.join(failed)} 分位计算失败，今日不推送该品种（其余正常），请检查数据源")
+        ok = push_wechat("数据缺失", f"{'、'.join(failed)} 分位算不出，今日跳过该品种")
         if ok:
             state["broken_alerted_date"] = gen_date
         else:
@@ -203,6 +211,7 @@ def run_core():
         return
 
     parts = []
+    msg_dates = []          # 有消息的品种各自的数据日，标题日期取它（不是运行日）
     results = {}
     evaluated = {}          # 本批实际评估过的品种 -> 数据日（推送成功才标记键）
     held_map = {}           # 本批持仓合约记录：prod -> (near, far) 或 (None, None) 表示清仓
@@ -238,7 +247,7 @@ def run_core():
         # 数据新鲜度：面板末行距运行日超过阈值交易日 → 告警（否则数据源一挂就无声死掉）
         tdiff = trading_days_between(qdate, gen_date)
         if tdiff > STALE_TD:
-            stale_msgs.append(f"{prod} 面板数据滞后 {tdiff} 个交易日（末行 {qdate}），信号可能基于旧数据")
+            stale_msgs.append(f"{prod} 滞后 {tdiff} 日 末行{qdate[5:]}")
 
         # 按品种独立幂等：该品种此数据日已处理过 → 跳过（不重推、不重评）
         if state.get(f"{prod}_key") == qdate:
@@ -257,17 +266,21 @@ def run_core():
 
         if holding:
             if mismatch:
-                msg = f"{prod} 合约已变 请核对持仓"
+                # 状态机失同步、必须人工干预的分支：必须给出「原持仓 / 现面板」两对代码，
+                # 否则用户不知道该平哪个合约（独立审查 C2：压短时把代码删了，指令不可执行）
+                msg = (f"{prod} 原{_c4(held_near)}/{_c4(held_far)}"
+                       f" 现{_c4(near)}/{_c4(far)} 请核对")
                 new_h = 0
                 held_map[prod] = (None, None)
             elif in_roll:
-                msg = f"{prod} 平{near[-4:]}/{far[-4:]} 换月"
+                msg = f"{prod} 平{_c4(near)}/{_c4(far)} 换月"
                 new_h = 0
                 held_map[prod] = (None, None)
             # else 持仓中且未到换月：不推
         else:
             if not in_roll and cur_pct >= enter_high:
-                msg = f"{prod} 多{near[-4:]}空{far[-4:]} 开仓"
+                # 多=近月、空=隔季（固定组合）；合约号后 4 位已能看出哪个更近
+                msg = f"{prod} 多{_c4(near)}空{_c4(far)}"
                 new_h = 1
                 held_map[prod] = (near, far)
             # else 空仓且(分位未达标 或 处于换月窗口)：不推（无状态变化，避免每天骚扰「不用开仓」）
@@ -275,24 +288,29 @@ def run_core():
         results[prod] = new_h
         if msg:
             parts.append(msg)
+            msg_dates.append(qdate)      # 标题日期取「实际有消息的品种」的数据日，不用运行日
             print(f"{prod}: {msg}")
         else:
             print(f"{prod}: 持仓中/换月窗口/等待中，不推送")
 
     # 数据滞后告警（每日最多一次）：推送失败则不写去重键 → 下次重试
     if stale_msgs and state.get("stale_alerted_date") != gen_date:
-        ok = push_wechat("⚠️ IM/IC 数据滞后告警", "\n".join(stale_msgs))
+        # 一行一个品种，微信模板消息按行渲染，换行符在字段内会被丢掉
+        ok = push_wechat("数据滞后告警", stale_msgs + ["请检查数据源"])
         if ok:
             state["stale_alerted_date"] = gen_date
         else:
             _PUSH_FAILED["v"] = True
 
     if parts:
-        # 微信模板消息只显示约 40 字符、换行会被吞：动作放标题（标题更宽），正文只放品种与合约
-        desp = "；".join(parts)
-        late = any(is_exec_day_past(dt.date.fromisoformat(q)) for q in evaluated.values())
-        act = "已过·按现价" if late else "次日开盘"
-        ok = push_wechat(f"跨期操作 {gen_date} {act}", desp)
+        # 微信可见约 30 字：动作放标题，正文只放品种与合约，两者都能完整显示
+        qdate_shown = max(msg_dates) if msg_dates else gen_date
+        # 独立审查 C1：标题必须用「数据日」，不能用运行日。cron 在北京 00:00/01:00 跑，
+        # 运行日恒比数据日晚一天，标题写运行日会让「次日开盘」被理解成再晚一天。
+        # M5：只按「本条消息涉及的品种」判断延迟，避免另一品种数据滞后把新鲜品种的提示改掉
+        late = any(is_exec_day_past(dt.date.fromisoformat(q)) for q in msg_dates)
+        act = "已过‧按现价" if late else "次日开盘"
+        ok = push_wechat(f"跨期操作 {qdate_shown} {act}", "；".join(parts))
         if ok:
             # 只有推送成功才写新状态 + 标记各品种已处理数据日
             state.update(results)
@@ -338,7 +356,7 @@ def main():
             sys.exit(1)
         today = dt.date.today().isoformat()
         # 只有推送成功才写去重键，避免当天告警因推送失败而静默丢失
-        if st.get("alerted_date") != today and push_wechat("⚠️ IM/IC 信号系统异常", err):
+        if st.get("alerted_date") != today and push_wechat("IM/IC 系统异常", f"运行失败：{str(e)[:36]}"):
             st["alerted_date"] = today
             save_state(st)   # M6：原子写，且不改持仓状态（异常后下次继续重试）
         # 不标记 processed_key → 下次运行继续重试
