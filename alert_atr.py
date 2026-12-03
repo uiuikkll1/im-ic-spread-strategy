@@ -23,7 +23,6 @@ import json
 import sys
 import time
 import datetime as dt
-import requests
 import pandas as pd
 import numpy as np
 
@@ -31,6 +30,7 @@ import numpy as np
 # index_zh_a_hist 改名 index_zh_hist_em，旧名直接 AttributeError。
 # 兼容层按「新名 -> 旧名 -> HTTP 直连」探测，不再依赖 akshare 具体版本。
 from ak_compat import index_daily_sina, index_daily_em, client_version
+from notify import push_wechat, channels as push_channels
 
 # ---------- 策略参数 ----------
 SYMBOL = "sh000852"          # 中证1000 指数（新浪系，带 sh 前缀）
@@ -41,7 +41,6 @@ MULT = 0.6
 BODY_THR = 0.0               # 实体阈值（占开盘价比例），0 = 不限制
 STATE_FILE = "atr_state.json"
 
-SERVERCHAN_KEY = os.environ.get("SERVERCHAN_KEY", "")
 # 本次运行是否有推送失败。命中时整次 run 以非零退出（job 变红），
 # 否则「心跳发不出去」这件事在 Actions 上看仍然是一片绿色，等于没有监控。
 _PUSH_FAILED = {"v": False}
@@ -183,42 +182,16 @@ def compute_signal():
     return d, c, o, up, m, b, buy_trig, sell_trig
 
 
-def push_wechat(title, desp):
-    """调用 Server酱，并校验返回 JSON 中的 code；code=0 才算真正递交到微信。"""
-    if not SERVERCHAN_KEY:
-        print("未配置 SERVERCHAN_KEY，跳过推送")
-        return False
-    try:
-        r = requests.post(
-            f"https://sctapi.ftqq.com/{SERVERCHAN_KEY}.send",
-            data={"title": title, "desp": desp},
-            timeout=10,
-        )
-        print("Server酱返回:", r.status_code, r.text[:300])
-        if r.status_code != 200:
-            print(f"推送失败：HTTP {r.status_code}")
-            return False
-        try:
-            data = r.json()
-        except Exception as e:
-            print(f"推送失败：返回不是合法 JSON，{e}")
-            return False
-        code = data.get("code")
-        if code == 0:
-            print("推送成功：平台已递交微信")
-            return True
-        print(f"推送失败：Server酱 code={code}，message={data.get('message', '')}")
-        return False
-    except Exception as e:
-        print("推送异常:", e)
-        return False
+# 推送层已抽到 notify.py（PushPlus 主 + Server酱 兜底），此处不再自带实现。
+# 2026-12-03：Server酱免费版 5 条/天额度被占满后会静默失败，故改双通道。
 
 
 def run_core():
+    print(f"[push] 可用通道: {', '.join(push_channels()) or '无（配好 token 前所有推送都会失败）'}")
     try:
         st = load_state()
     except StateCorrupt:
-        return   # 状态损坏已在 load_state 内告警，今日放弃推送
+        raise       # 交给 main 统一让 job 变红：状态坏了等于持仓状态未知，不能静默
 
     # 1) 取信号（失败=数据缺失）
     try:
@@ -231,6 +204,8 @@ def run_core():
             if push_wechat("⚠️ ATR 数据缺失告警", err):
                 st["data_alerted_date"] = today
                 save_state(st)
+            else:
+                _PUSH_FAILED["v"] = True
         return
 
     d_str = f"{d:%Y-%m-%d}"
@@ -253,6 +228,8 @@ def run_core():
                            "数据滞后计数已回退为周一到周五近似，请检查依赖环境"):
                 st["cal_alerted_date"] = today
                 save_state(st)
+            else:
+                _PUSH_FAILED["v"] = True
 
     # 2) H3 数据滞后告警（必须在幂等守卫之前！即便今天已处理过该数据日，
     #    只要行情冻结(d 不前进)也应每日告警，否则数据源一挂就静默死掉、
@@ -266,6 +243,8 @@ def run_core():
                            f"信号可能基于旧数据，请检查数据源"):
                 st["stale_alerted_date"] = today
                 save_state(st)
+            else:
+                _PUSH_FAILED["v"] = True
 
     # 3) 防漏推：该数据日(最后交易日的K线)已处理过（重复跑/双 cron/重试/周末）则跳过。
     #    用数据日而非运行日：双 cron 19:00/20:00 与周末看到的是同一根K线，第二次应跳过。
@@ -306,6 +285,9 @@ def run_core():
             save_state(st)
         else:
             # 推送失败：保留旧状态（holding 不变），不标记已处理，下次重试
+            # 2026-12-03 独立审查 C1：原来只 print，失败时 job 依然全绿、也没有 ::error::，
+            # 与心跳分支的口径不一致（心跳修了、信号漏了）。买卖信号发不出去比心跳丢更严重。
+            _PUSH_FAILED["v"] = True
             print(f"{d_str} 推送失败，保留旧状态，不标记已处理，下次继续尝试")
     else:
         # 无信号日：不翻转状态。
@@ -337,7 +319,8 @@ def main():
     try:
         run_core()
     except StateCorrupt:
-        return   # 状态损坏已告警，不再重复推异常
+        # 状态损坏已在 load_state 内告警，但 job 仍需变红（持仓状态未知=最危险的状态）
+        sys.exit(1)
     except Exception as e:
         err = f"ATR 信号系统异常：{e}"
         print(err)

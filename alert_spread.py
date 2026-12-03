@@ -18,11 +18,11 @@ IM/IC 跨期展期策略 —— 每日收盘后推送「明日操作」到微信
   5) workflow 双 cron + concurrency 防并发双推
 """
 import os
+import sys
 import json
 import datetime as dt
 import numpy as np
 import pandas as pd
-import requests
 
 # 注意：这里原有一行 `import akshare as ak`，全文并无任何 ak. 调用（僵尸依赖）。
 # 已删除 —— 否则 akshare 一旦装坏/改名导致导入异常，IM/IC 推送会在 import 阶段
@@ -30,9 +30,12 @@ import requests
 from live_signal import PARAMS
 import backtest_im_spread as v1
 from spread_hold_lib import contract_last_trade_day
+from notify import push_wechat, channels as push_channels
 
-SERVERCHAN_KEY = os.environ.get("SERVERCHAN_KEY", "")
 STATE_FILE = "spread_state.json"
+# 本次运行是否有推送失败。命中时整次 run 以非零退出（job 变红），
+# 否则「该平不平/该开没开」这种事在 Actions 上仍然是一片绿色，等于没有监控。
+_PUSH_FAILED = {"v": False}
 STALE_TD = 5     # 面板末行距运行日超过 5 个交易日即视为数据滞后，发告警
 # M7：股指期货 15:00 收盘，留 10 分钟给数据源落定。此前的当日K线一律视为盘中快照。
 CLOSE_SETTLE = dt.time(15, 10)
@@ -100,35 +103,7 @@ def _alert_once(marker, title, desp, today):
         pass
 
 
-def push_wechat(title, desp):
-    """调用 Server酱，并校验返回 JSON 中的 code；code=0 才算真正递交到微信。"""
-    if not SERVERCHAN_KEY:
-        print("未配置 SERVERCHAN_KEY，跳过推送")
-        return False
-    try:
-        r = requests.post(
-            f"https://sctapi.ftqq.com/{SERVERCHAN_KEY}.send",
-            data={"title": title, "desp": desp},
-            timeout=10,
-        )
-        print("Server酱返回:", r.status_code, r.text[:300])
-        if r.status_code != 200:
-            print(f"推送失败：HTTP {r.status_code}")
-            return False
-        try:
-            data = r.json()
-        except Exception as e:
-            print(f"推送失败：返回不是合法 JSON，{e}")
-            return False
-        code = data.get("code")
-        if code == 0:
-            print("推送成功：平台已递交微信")
-            return True
-        print(f"推送失败：Server酱 code={code}，message={data.get('message', '')}")
-        return False
-    except Exception as e:
-        print("推送异常:", e)
-        return False
+# 推送层已抽到 notify.py（PushPlus 主 + Server酱 兜底），此处不再自带实现。
 
 
 def refresh_panels():
@@ -173,10 +148,11 @@ def compute_pct(prod, W):
 
 
 def run_core():
+    print(f"[push] 可用通道: {', '.join(push_channels()) or '无（配好 token 前所有推送都会失败）'}")
     try:
         state = load_state()
     except StateCorrupt:
-        return   # 状态损坏已在 load_state 内告警，今日放弃推送
+        raise       # 交给 main 统一让 job 变红：状态坏了等于持仓状态未知，不能静默
 
     # 先刷新面板（失败回退旧面板），保证分位基于最新连续序列
     refresh_panels()
@@ -194,6 +170,8 @@ def run_core():
                              "换月窗口判断可能失真，请检查依赖环境")
             if ok:
                 state["cal_alerted_date"] = gen_date
+            else:
+                _PUSH_FAILED["v"] = True
 
     # 逐品种算分位；失败的记下来单独告警，不拖累另一个品种
     pct_map = {}
@@ -214,10 +192,14 @@ def run_core():
                          f"{'、'.join(failed)} 分位计算失败，今日不推送该品种（其余正常），请检查数据源")
         if ok:
             state["broken_alerted_date"] = gen_date
+        else:
+            _PUSH_FAILED["v"] = True
 
     if not pct_map:
         print("两品种分位均计算失败，本次不推送（保留旧状态，下次重试）")
         save_state(state)
+        # 两个品种都算不出来 = 数据链路整体坏了，必须让 job 变红
+        _PUSH_FAILED["v"] = True
         return
 
     parts = []
@@ -306,6 +288,8 @@ def run_core():
         ok = push_wechat("⚠️ IM/IC 数据滞后告警", "\n".join(stale_msgs))
         if ok:
             state["stale_alerted_date"] = gen_date
+        else:
+            _PUSH_FAILED["v"] = True
 
     if parts:
         desp = f"生成日期：{gen_date}\n\n" + "\n\n".join(parts)
@@ -329,6 +313,8 @@ def run_core():
                     state[f"{p}_far"] = f
         else:
             # 推送失败：保留旧状态，不标记已处理，下次重试
+            # 2026-12-03 独立审查 C2：原来只 print，开平仓信号发不出去而 job 仍全绿
+            _PUSH_FAILED["v"] = True
             print(f"数据日 {gen_date} 推送失败，保留旧状态，不标记已处理，下次继续尝试")
     else:
         # 无操作日：不翻转持仓，但评估过的品种标记数据日（避免重复跑空/周末噪音）
@@ -342,7 +328,9 @@ def main():
     try:
         run_core()
     except StateCorrupt:
-        return   # 状态损坏已告警，不再重复推异常
+        # 状态损坏已在 load_state 内告警，但 job 仍需变红：
+        # 状态机坏了意味着该平不平/可能重复开仓，不能靠用户自己翻日志发现。
+        sys.exit(1)
     except Exception as e:
         err = f"IM/IC 信号系统异常：{e}"
         print(err)
@@ -352,13 +340,19 @@ def main():
             st = json.load(open(STATE_FILE, "r", encoding="utf-8"))
         except Exception:
             print("状态文件不可读，跳过告警去重写入（不覆盖原文件，避免持仓被清空）")
-            return
+            sys.exit(1)
         today = dt.date.today().isoformat()
         # 只有推送成功才写去重键，避免当天告警因推送失败而静默丢失
         if st.get("alerted_date") != today and push_wechat("⚠️ IM/IC 信号系统异常", err):
             st["alerted_date"] = today
             save_state(st)   # M6：原子写，且不改持仓状态（异常后下次继续重试）
         # 不标记 processed_key → 下次运行继续重试
+        sys.exit(1)   # 2026-12-03 独立审查 C2：异常必须让 job 变红
+
+    # 推送失败（开平仓信号或各类告警）同样让 run 变红，否则「发不出去」在 Actions 上无迹可寻
+    if _PUSH_FAILED["v"]:
+        print("::error::存在推送失败，本次 run 标记为失败（未标记数据日，下次会重试）")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

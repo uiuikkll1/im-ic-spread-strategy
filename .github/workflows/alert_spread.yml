@@ -39,6 +39,7 @@ jobs:
 
       - name: Run IM/IC alert (push to WeChat)
         env:
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
           SERVERCHAN_KEY: ${{ secrets.SERVERCHAN_KEY }}
           TZ: 'Asia/Shanghai'
         run: python alert_spread.py
