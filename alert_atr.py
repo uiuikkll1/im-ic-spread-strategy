@@ -20,6 +20,7 @@ ATR 用 Wilder 平滑（与回测 top1 口径一致）。
 """
 import os
 import json
+import sys
 import time
 import datetime as dt
 import requests
@@ -41,6 +42,9 @@ BODY_THR = 0.0               # 实体阈值（占开盘价比例），0 = 不限
 STATE_FILE = "atr_state.json"
 
 SERVERCHAN_KEY = os.environ.get("SERVERCHAN_KEY", "")
+# 本次运行是否有推送失败。命中时整次 run 以非零退出（job 变红），
+# 否则「心跳发不出去」这件事在 Actions 上看仍然是一片绿色，等于没有监控。
+_PUSH_FAILED = {"v": False}
 STALE_TD = 5     # 最新行情距今日超过 5 个交易日即视为数据滞后，发告警
 # M7：A股 15:00 收盘，留 10 分钟给数据源落定。此前的当日K线一律视为盘中快照。
 CLOSE_SETTLE = dt.time(15, 10)
@@ -304,22 +308,29 @@ def run_core():
             # 推送失败：保留旧状态（holding 不变），不标记已处理，下次重试
             print(f"{d_str} 推送失败，保留旧状态，不标记已处理，下次继续尝试")
     else:
-        # 无信号日：不翻转状态，仅标记该日已处理（避免重复跑空/周末噪音）
+        # 无信号日：不翻转状态。
         # 2026-12-03 加：每日巡检心跳。
         # 之前「无信号就静默」有个致命副作用——用户无法区分「今天真没信号」和「系统挂了没跑」，
         # 12-01 漏推就是这么被发现的（还是靠人去翻 Actions 记录）。每个数据日推一条极简巡检，
         # 收不到就说明链路断了，可以立刻察觉。去重直接复用 processed_key（同一天只发一次）。
-        push_wechat(
+        beat_ok = push_wechat(
             f"ATR 巡检 {d_str}：无信号",
             f"中证1000 收盘 {c:.2f}｜MA{MA_N} {m:.2f}｜上轨 {up:.2f}\n\n"
             f"当前状态：{'持仓中' if holding else '空仓'}\n"
-            f"今日无信号，无需操作。\n\n"
-            f"—— 这是每个交易日的例行巡检，用来确认推送链路正常。\n"
-            f"如果某个交易日没收到这条，说明推送没跑成功，请检查。"
+            f"数据日 {d_str} 无信号，无需操作。\n\n"
+            f"—— 每个交易日都会发这条巡检，用来确认推送链路正常。\n"
+            f"如果某个交易日没收到，说明推送没跑成功，请检查。"
         )
-        st["processed_key"] = d_str
-        save_state(st)
-        print(f"{d_str} 无信号（holding={holding}），已推送巡检")
+        if beat_ok:
+            st["processed_key"] = d_str
+            save_state(st)
+            print(f"{d_str} 无信号（holding={holding}），已推送巡检")
+        else:
+            # C1：推送失败绝不能推进 processed_key。否则幂等守卫会把这个数据日挡死，
+            # 后续补跑点再也不会重试 —— 心跳永远发不出去，也永远不报错，
+            # 正好复现这次要消灭的「静默失效」。与上面信号分支保持一致：失败即不标记。
+            _PUSH_FAILED["v"] = True
+            print(f"{d_str} 巡检推送失败，不标记已处理，等下次运行重试")
 
 
 def main():
@@ -343,6 +354,13 @@ def main():
             st["alerted_date"] = today
             save_state(st)
         # 不标记 processed_key → 下次运行继续重试
+        sys.exit(1)   # 异常必须让 job 变红，否则「每天都异常」在 Actions 上也是绿的
+
+    # C2：推送失败（信号或巡检）必须让 run 变红。心跳本身就是活性信号，
+    # 它发不出去而 job 仍然是绿的，等于没有监控。
+    if _PUSH_FAILED["v"]:
+        print("::error::存在推送失败，本次 run 标记为失败（未标记数据日，下次会重试）")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
