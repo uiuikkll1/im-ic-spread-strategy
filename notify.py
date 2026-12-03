@@ -36,20 +36,39 @@ _LAST = {"channel": "", "fallback": False}
 # 进程内 access_token 缓存（一次运行最多发两条，取一次够用）
 _WX_TOKEN = {}
 
+# 微信模板消息单字段上限 200 字符（超限 errcode 45002），留 10 字余量
+WX_MAX_FIELD = 190
+
+
+def _clip(text, limit=WX_MAX_FIELD):
+    """超长裁剪兜底。真正该做的是在生成侧把文案压短，这里只是最后一道保险，
+    避免「某天文案偏长就天天 45002、天天降级到备用通道」这种慢性故障。"""
+    if len(text) <= limit:
+        return text
+    print(f"::warning::文案 {len(text)} 字超过微信模板消息 {limit} 字上限，已截断，请检查文案生成侧")
+    return text[:limit - 1] + "…"
+
 
 def _classify_exc(e):
     """把网络异常分成「确定没发出」和「可能已发出」两类。
 
-    独立审查指出：DNS 解析失败、连接被拒都说明请求根本没到服务端，
-    若一律判为「结果未知」就永远不会走兜底，等于把「主通道挂了」这种最常见的
-    故障变成了单点。只有 ReadTimeout（请求已发出、等响应超时）才算结果未知。
+    独立审查指出两个反向错误，都必须避开：
+    - DNS 解析失败、连接被拒说明请求根本没到服务端，若判 UNKNOWN 就永远不走兜底，
+      等于把「主通道挂了」这种最常见的故障变成单点 → 判 FAIL；
+    - RemoteDisconnected（连接已建立、响应读到一半断开）可能已受理，
+      若判 FAIL 会重复推送 → 判 UNKNOWN。
     """
     if isinstance(e, requests.exceptions.ReadTimeout):
         return UNKNOWN
-    if isinstance(e, (requests.exceptions.ConnectTimeout,
-                      requests.exceptions.ConnectionError)):
+    if isinstance(e, requests.exceptions.ConnectTimeout):
         return FAIL
-    return UNKNOWN   # 其余异常保守处理：宁可让下个定时点重试，也不重复推送
+    if isinstance(e, requests.exceptions.ConnectionError):
+        s = str(e).lower()
+        if ("remote end closed" in s or "connection aborted" in s
+                or "remotedisconnected" in s):
+            return UNKNOWN
+        return FAIL   # DNS 失败 / 连接被拒：请求没发出去
+    return UNKNOWN   # 其余异常保守处理：宁可下个定时点重试，也不重复推送
 
 
 def _classify_status(code):
@@ -86,6 +105,11 @@ def _push_wxtpl(title, desp):
     模板内容需为：
         标题：{{title.DATA}}
         内容：{{content.DATA}}
+
+    两个约束（2026-12-03 实测）：
+    1) data 值里的 \\n 会被丢掉，只显示第一行 —— 所以正文必须是单行，用「｜」分隔；
+    2) 单字段上限 200 字符，超过返回 errcode 45002 —— 超了不仅发不出，
+       还会因为判 FAIL 而天天降级到备用通道，故此处做截断兜底并打 warning。
     """
     appid = os.environ.get("WX_APPID", "").strip()
     secret = os.environ.get("WX_SECRET", "").strip()
@@ -95,10 +119,20 @@ def _push_wxtpl(title, desp):
         print("[push] 未完整配置 WX_APPID/WX_SECRET/WX_TEMPLATE_ID/WX_OPENID")
         return SKIP
 
-    # 独立审查 M6：从网页复制的凭证常带首尾空格/换行，strip 掉再校验
+    title = _clip(title)
+    desp = _clip(desp)
+
     for attempt in (1, 2):
+        # 取 token 单独 try：这一阶段失败说明消息一定没发出去，属于可安全降级的 FAIL。
+        # （独立审查 C1：原先与发送混在同一个 try 里，被归为「结果未知」，
+        #  导致 token 一坏就永远不走兜底，模板消息一次都不会尝试。）
         try:
             tok = _wx_access_token(appid, secret)
+        except Exception as e:
+            print(f"[push] 取 access_token 失败（{type(e).__name__}），消息未发出 -> fail")
+            return FAIL
+
+        try:
             r = requests.post(
                 "https://api.weixin.qq.com/cgi-bin/message/template/send",
                 params={"access_token": tok},
@@ -122,6 +156,9 @@ def _push_wxtpl(title, desp):
             data = r.json()
         except Exception as e:
             print(f"[push] 微信返回不是合法 JSON（结果未知）: {e}")
+            return UNKNOWN
+        if not isinstance(data, dict):
+            print(f"[push] 微信返回结构异常（结果未知）: {type(data)}")
             return UNKNOWN
 
         code = data.get("errcode")

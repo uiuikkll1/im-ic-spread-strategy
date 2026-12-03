@@ -257,21 +257,17 @@ def run_core():
 
         if holding:
             if mismatch:
-                msg = (f"【{prod} 状态重置】持仓合约已变化：原持有 {held_near}/{held_far}，"
-                       f"当前面板合约 {near}/{far}。疑似换月/到期且平仓推送未成功，"
-                       f"已将状态重置为清仓，请人工核对实际持仓并按新信号操作。")
+                msg = f"{prod} 合约已变 请核对持仓"
                 new_h = 0
                 held_map[prod] = (None, None)
             elif in_roll:
-                msg = (f"【{prod} 明日】平仓（换月）：平多 {near} + 平空 {far}\n\n"
-                       f"当月距到期 {cnt} 交易日（最后交易日 {ltd}）")
+                msg = f"{prod} 平{near[-4:]}/{far[-4:]} 换月"
                 new_h = 0
                 held_map[prod] = (None, None)
             # else 持仓中且未到换月：不推
         else:
             if not in_roll and cur_pct >= enter_high:
-                msg = (f"【{prod} 明日】开仓：多 {near} + 空 {far}\n\n"
-                       f"分位 {cur_pct:.2f} ≥ {enter_high}，当日价差率 {(nlast - flast) / nlast:.3f}（报价日 {qdate}），次日开盘执行")
+                msg = f"{prod} 多{near[-4:]}空{far[-4:]} 开仓"
                 new_h = 1
                 held_map[prod] = (near, far)
             # else 空仓且(分位未达标 或 处于换月窗口)：不推（无状态变化，避免每天骚扰「不用开仓」）
@@ -292,12 +288,11 @@ def run_core():
             _PUSH_FAILED["v"] = True
 
     if parts:
-        desp = f"生成日期：{gen_date}\n\n" + "\n\n".join(parts)
-        # C1：信号延迟到「次日开盘」之后才送达时，必须标注，别让用户照着已过期的时点操作
-        if any(is_exec_day_past(dt.date.fromisoformat(q)) for q in evaluated.values()):
-            desp += ("\n\n⚠️ 推送延迟：上述操作原定于数据日的下一交易日 09:30 开盘执行，该时点已过。"
-                     "若尚未执行，请按当前价自行判断再操作。")
-        ok = push_wechat("IM/IC 跨期展期 明日操作", desp)
+        # 微信模板消息只显示约 40 字符、换行会被吞：动作放标题（标题更宽），正文只放品种与合约
+        desp = "；".join(parts)
+        late = any(is_exec_day_past(dt.date.fromisoformat(q)) for q in evaluated.values())
+        act = "已过·按现价" if late else "次日开盘"
+        ok = push_wechat(f"跨期操作 {gen_date} {act}", desp)
         if ok:
             # 只有推送成功才写新状态 + 标记各品种已处理数据日
             state.update(results)

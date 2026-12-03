@@ -254,30 +254,28 @@ def run_core():
 
     # 4) 信号推送（仅在状态切换时推一次）
     holding = int(st.get("holding", 0))
-    msg = None
+    msg = None          # 正文。微信模板消息只显示约 40 字符、换行直接被吞，
+    title = None        # 所以文案必须短，动作放标题、数字放正文
     new_state = holding
+
+    # 延迟送达时把「次日开盘」换成「时点已过」，避免用户照过期时点操作
+    act = "时点已过·按现价" if is_exec_day_past(d.date()) else "次日开盘"
 
     if holding == 0:                       # 当前空仓
         if buy_trig:
-            msg = (f"【ATR 买入信号】{d_str}\n\n"
-                   f"中证1000 收盘 {c:.2f} > 上轨 {up:.2f}（MA{MA_N}+{MULT}×ATR{ATR_N}），实体比 {b:.3f}≥{BODY_THR}\n\n"
-                   f"→ 次日开盘买入")
+            title = f"ATR 买入 {d_str}"
+            msg = f"收盘 {c:.2f} 破上轨 {up:.2f}｜{act}买"
             new_state = 1
         # 否则：空仓未突破，不推
     else:                                  # 当前持仓
         if sell_trig:
-            msg = (f"【ATR 卖出信号】{d_str}\n\n"
-                   f"中证1000 收盘 {c:.2f} < MA{MA_N} {m:.2f}\n\n"
-                   f"→ 次日开盘离场")
+            title = f"ATR 卖出 {d_str}"
+            msg = f"收盘 {c:.2f} 破 MA{MA_N} {m:.2f}｜{act}卖"
             new_state = 0
         # 否则：持仓中未触发卖出，不推（不打扰）
 
     if msg:
-        # C1：推送延迟到「次日开盘之后」才送达时，加显式标注，避免用户照「次日开盘」操作
-        if is_exec_day_past(d.date()):
-            msg += (f"\n\n⚠️ 推送延迟：数据日为 {d_str}，原定执行时点（下一交易日 09:30 开盘）已过。"
-                    f"若尚未执行，请按当前价自行判断再操作。")
-        ok = push_wechat("ATR突破策略信号", msg)
+        ok = push_wechat(title, msg)
         if ok:
             # 只有推送成功才写新状态 + 标记已处理（数据日）
             st["holding"] = new_state
@@ -296,12 +294,8 @@ def run_core():
         # 12-01 漏推就是这么被发现的（还是靠人去翻 Actions 记录）。每个数据日推一条极简巡检，
         # 收不到就说明链路断了，可以立刻察觉。去重直接复用 processed_key（同一天只发一次）。
         beat_ok = push_wechat(
-            f"ATR 巡检 {d_str}：无信号",
-            f"中证1000 收盘 {c:.2f}｜MA{MA_N} {m:.2f}｜上轨 {up:.2f}\n\n"
-            f"当前状态：{'持仓中' if holding else '空仓'}\n"
-            f"数据日 {d_str} 无信号，无需操作。\n\n"
-            f"—— 每个交易日都会发这条巡检，用来确认推送链路正常。\n"
-            f"如果某个交易日没收到，说明推送没跑成功，请检查。"
+            f"ATR 巡检 {d_str} 无信号",
+            f"{c:.2f}｜MA{MA_N} {m:.2f}｜{'持仓中' if holding else '空仓'}｜无需操作"
         )
         if beat_ok:
             st["processed_key"] = d_str
