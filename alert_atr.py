@@ -30,7 +30,7 @@ import numpy as np
 # index_zh_a_hist 改名 index_zh_hist_em，旧名直接 AttributeError。
 # 兼容层按「新名 -> 旧名 -> HTTP 直连」探测，不再依赖 akshare 具体版本。
 from ak_compat import index_daily_sina, index_daily_em, client_version
-from notify import push_wechat, channels as push_channels
+from notify import push_wechat, channels as push_channels, last_status, UNKNOWN
 
 # ---------- 策略参数 ----------
 SYMBOL = "sh000852"          # 中证1000 指数（新浪系，带 sh 前缀）
@@ -181,7 +181,45 @@ def compute_signal():
 
     buy_trig = (c > up) and (b >= BODY_THR)
     sell_trig = (c < m)
-    return d, c, o, up, m, b, buy_trig, sell_trig
+
+    # 全序列信号（给 replay 用）。逐 bar 的触发条件与上面「最后一根」完全同一套表达式，
+    # 避免两处口径分叉：曾经出现过「最新 bar 用一套判定、历史重放用另一套」的错位。
+    sig = pd.DataFrame({
+        "date": df["date"],
+        "Close": close.astype(float),
+        "ma": ma.astype(float),
+        "up": upper.astype(float),
+        "buy": (close > upper) & (body >= BODY_THR),
+        "sell": close < ma,
+    })
+    return d, c, o, up, m, b, buy_trig, sell_trig, sig
+
+
+def replay(sig):
+    """从第一根 K 线开始按策略规则顺序推演，返回 (信号列表, 最终持仓)。
+
+    为什么不再相信状态文件里累加出来的 holding：
+    2026-12-01 那天因为 GitHub 定时任务没跑，卖出信号从未被评估，holding 就永久卡在
+    1（持仓），到 12-03 还在推「持仓中无需操作」——实际策略早已空仓。只要有一天的
+    运行被跳过，累加式状态就再也回不来。改成每次从全历史确定性重放后，holding 变成
+    数据的函数，跟过去有没有跑成功无关，这类漂移在结构上不可能发生。
+
+    信号列表元素：(数据日, 'buy'/'sell', 收盘价, 参照线(上轨或均线))。
+    """
+    hold = 0
+    out = []
+    for i in range(len(sig)):
+        up_i = sig["up"].iat[i]
+        ma_i = sig["ma"].iat[i]
+        if pd.isna(up_i) or pd.isna(ma_i):
+            continue                      # 均线/ATR 未成形的预热期
+        if hold == 0 and bool(sig["buy"].iat[i]):
+            hold = 1
+            out.append((sig["date"].iat[i], "buy", float(sig["Close"].iat[i]), float(up_i)))
+        elif hold == 1 and bool(sig["sell"].iat[i]):
+            hold = 0
+            out.append((sig["date"].iat[i], "sell", float(sig["Close"].iat[i]), float(ma_i)))
+    return out, hold
 
 
 # 推送层已抽到 notify.py（PushPlus 主 + Server酱 兜底），此处不再自带实现。
@@ -197,7 +235,7 @@ def run_core():
 
     # 1) 取信号（失败=数据缺失）
     try:
-        d, c, o, up, m, b, buy_trig, sell_trig = compute_signal()
+        d, c, o, up, m, b, buy_trig, sell_trig, sig = compute_signal()
     except Exception as e:
         err = f"ATR 数据源缺失/异常：{e}"
         print(err)
@@ -245,49 +283,88 @@ def run_core():
             else:
                 _PUSH_FAILED["v"] = True
 
-    # 3) 防漏推：该数据日(最后交易日的K线)已处理过（重复跑/双 cron/重试/周末）则跳过。
+    # 3) 状态自愈：holding 一律由全历史重放推导，不再采信状态文件里的累加值。
+    #    即使本次因为幂等守卫要跳过推送，也先把持仓纠正过来——12-03 那次就是
+    #    「今天已处理过」直接 return，导致错误的 holding=1 一直挂在文件里。
+    #    注意：这一步必须在幂等守卫之前，否则自愈永远轮不到执行。
+    signals, holding = replay(sig)
+    if int(st.get("holding", 0)) != holding:
+        print(f"[state] 持仓状态自愈：文件 {st.get('holding')} -> 重放推导 {holding}")
+        st["holding"] = holding
+        save_state(st)
+
+    # 5) 防漏推：该数据日已处理过（重复跑/双 cron/重试/周末）则跳过。
     #    用数据日而非运行日：双 cron 19:00/20:00 与周末看到的是同一根K线，第二次应跳过。
-    if st.get("processed_key") == d_str:
-        print(f"{d_str} 已处理过（防重复推送），跳过")
+    #    必须用 <= 而不是 ==：数据源偶发回退（东财瞬时失败、只剩新浪但新浪滞后一天）时
+    #    d_str 会小于已处理的数据日。用 == 会漏过守卫 → pending 为空 → 走巡检分支把
+    #    processed_key 写回更早的日子 → 数据恢复后那一天被当成新信号**重复推送**一次。
+    prev_key = str(st.get("processed_key") or "")
+    if prev_key and d_str <= prev_key:
+        print(f"{d_str} 不晚于已处理数据日 {prev_key}，跳过（防重复推送）")
         return
 
-    # 4) 信号推送（仅在状态切换时推一次）
-    holding = int(st.get("holding", 0))
-    msg = None          # 正文。微信模板消息只显示约 40 字符、换行直接被吞，
-    title = None        # 所以文案必须短，动作放标题、数字放正文
-    new_state = holding
+    # 6) 信号推送。待推 = 重放出的、晚于上次已处理数据日的信号。
+    #    正常情况下最多 1 条；若中间几天定时任务被跳过，会一次拿到多条。
+    pending = [s for s in signals if f"{s[0]:%Y-%m-%d}" > prev_key]
 
-    # 延迟送达时把「次日开盘」换成「时点已过」，避免用户照过期时点操作
-    act = "时点已过·按现价" if is_exec_day_past(d.date()) else "次日开盘"
+    msg = None          # 正文。微信模板消息一行可见约 40 字、换行直接被吞，
+    title = None        # 所以文案必须短：动作和日期放标题，数字放正文
 
-    if holding == 0:                       # 当前空仓
-        if buy_trig:
-            title = f"ATR 买入信号 {d_str} {act}"
-            msg = f"收盘 {c:.2f} 破上轨 {up:.2f}"
-            new_state = 1
-        # 否则：空仓未突破，不推
-    else:                                  # 当前持仓
-        if sell_trig:
-            title = f"ATR 卖出信号 {d_str} {act}"
-            msg = f"收盘 {c:.2f} 破 MA{MA_N} {m:.2f}"
-            new_state = 0
-        # 否则：持仓中未触发卖出，不推（不打扰）
+    if not prev_key:
+        # 首次运行 / 状态文件被重建：只建立基线，不追认历史信号。
+        # 否则可能把几年前的最后一笔信号当"按现价执行"推给用户，那是纯粹的误导。
+        st["processed_key"] = d_str
+        save_state(st)
+        print(f"无历史处理记录，仅建立基线 processed_key={d_str}，不追认历史信号")
+    elif pending:
+        sd, sd_kind, sd_close, sd_ref = pending[-1]
+        sd_str = f"{sd:%Y-%m-%d}"
+        # 时点用「信号日」判断，不是最新 bar：补推三天前的信号时"次日开盘"早已过去
+        act = "时点已过" if is_exec_day_past(sd.date()) else "次日开盘"
+        word = "买入" if sd_kind == "buy" else "卖出"
+        pos = "持仓" if holding else "空仓"
+        if sd_str == d_str:
+            # 当日信号：是"该做什么"的指令
+            title = f"ATR {word}信号 {sd_str} {act}"
+            if sd_kind == "buy":
+                msg = f"收盘 {sd_close:.2f} 破上轨 {sd_ref:.2f}"
+            else:
+                msg = f"收盘 {sd_close:.2f} 破 MA{MA_N} {sd_ref:.2f}"
+        elif len(pending) > 1:
+            # 漏了多天：净仓位是重放出来的最终态。措辞必须落在"现应如何"上，
+            # 不能只说"末次买入"——原本持仓的用户看到"买入"会误以为要加仓。
+            title = f"ATR 漏推{len(pending)}条 现应{pos}"
+            msg = f"末次{word} {sd_str} 收{sd_close:.2f}"
+        else:
+            # 漏了一天：同样给"现应如何"，不给过期指令
+            title = f"ATR 漏推{word} {sd_str}"
+            msg = f"现应{pos} 收{sd_close:.2f}"
 
     if msg:
+        # 上一次是「结果未知」（请求已发出但没拿到确定回复）时，本轮重发必须自报家门：
+        # 不重发可能漏掉信号，重发又可能让用户收到两条一样的买卖指令 ——
+        # 折中是照发，但标题加「重发·」，用户一眼能认出这条是重复的，不会误当新信号加仓。
+        if st.get("retry_unknown"):
+            title = f"重发·{title}"
         ok = push_wechat(title, msg)
         if ok:
-            # 只有推送成功才写新状态 + 标记已处理（数据日）
-            st["holding"] = new_state
+            # 只有推送成功才标记该数据日已处理；holding 已在上面按重放结果落盘
+            st.pop("retry_unknown", None)
             st["processed_key"] = d_str
             save_state(st)
         else:
-            # 推送失败：保留旧状态（holding 不变），不标记已处理，下次重试
-            # 2026-12-03 独立审查 C1：原来只 print，失败时 job 依然全绿、也没有 ::error::，
-            # 与心跳分支的口径不一致（心跳修了、信号漏了）。买卖信号发不出去比心跳丢更严重。
+            # 推送失败：不标记已处理，下次运行会重算出同一批 pending 继续重试。
+            # 2026-12-03 独立审查 C1：只 print 时 job 依然全绿、没有 ::error::，
+            # 与心跳分支口径不一致（心跳修了、信号漏了）。买卖信号发不出去比心跳丢更严重。
             _PUSH_FAILED["v"] = True
-            print(f"{d_str} 推送失败，保留旧状态，不标记已处理，下次继续尝试")
+            if last_status() == UNKNOWN:
+                st["retry_unknown"] = True
+                save_state(st)
+                print(f"{d_str} 推送结果未知（可能已送达），下轮重发并在标题标注「重发·」")
+            else:
+                print(f"{d_str} 推送失败，不标记已处理，下次继续尝试")
     else:
-        # 无信号日：不翻转状态。
+        # 无信号日：不翻转状态（holding 已由重放确定）。
         # 2026-12-03 加：每日巡检心跳。
         # 之前「无信号就静默」有个致命副作用——用户无法区分「今天真没信号」和「系统挂了没跑」，
         # 12-01 漏推就是这么被发现的（还是靠人去翻 Actions 记录）。每个数据日推一条极简巡检，
@@ -322,8 +399,10 @@ def main():
         try:
             st = json.load(open(STATE_FILE, "r", encoding="utf-8"))
         except Exception:
-            print("状态文件不可读，跳过告警去重写入（不覆盖原文件，避免持仓被清零）")
-            return
+            # 独立审查 M1：这里原来 return，等于 run 退出码 0、Actions 一片绿，
+            # 「状态文件损坏 + 每次都异常」这种最该被看见的故障反而完全静默。
+            print("::error::状态文件不可读且运行异常，无法写入告警去重（不覆盖原文件，避免持仓被清零）")
+            sys.exit(1)
         today = dt.date.today().isoformat()
         # 只有推送成功才写去重键，否则当天告警会因推送失败而静默丢失
         if st.get("alerted_date") != today and push_wechat("ATR 系统异常", f"运行失败：{str(e)[:36]}"):

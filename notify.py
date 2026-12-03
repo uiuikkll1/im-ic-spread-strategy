@@ -31,7 +31,7 @@ UNKNOWN = "unknown"  # 可能已下发（绝不降级重发，否则用户收两
 SKIP = "skip"        # 未配置该通道
 
 # 本次运行实际走了哪个通道，供调用方打日志排查
-_LAST = {"channel": "", "fallback": False}
+_LAST = {"channel": "", "fallback": False, "status": ""}
 
 # 进程内 access_token 缓存（一次运行最多发两条，取一次够用）
 _WX_TOKEN = {}
@@ -65,6 +65,16 @@ def _classify_exc(e):
         return UNKNOWN      # 请求已发出、只是等响应超时
     if isinstance(e, requests.exceptions.ConnectTimeout):
         return FAIL         # 连接都没建立，消息必然没发出
+    if isinstance(e, requests.exceptions.SSLError):
+        # 独立审查 M4：SSL 握手/证书失败发生在请求体发出之前，判 UNKNOWN 会让
+        # 兜底通道永远不启用（主通道证书一过期就整条链路死掉）。
+        # 但 SSLEOFError 这类"响应读到一半断"也归在 SSLError 下，不能一刀切判 FAIL，
+        # 所以只认握手阶段特征明显的措辞。
+        s = str(e).lower()
+        if ("certificate" in s or "handshake" in s
+                or "wrong version number" in s or "ssl module is not available" in s):
+            return FAIL
+        return UNKNOWN
     if isinstance(e, requests.exceptions.ConnectionError):
         s = str(e).lower()
         # 白名单：只有「连接根本没建立」才确定没发出。
@@ -278,7 +288,7 @@ def push_wechat(title, body):
     「第一个已配置的通道」视为主通道，之后的都算备用（标题加前缀 + warning）。
     """
     body_lines = [body] if isinstance(body, str) else [str(x) for x in body]
-    _LAST["channel"], _LAST["fallback"] = "", False
+    _LAST["channel"], _LAST["fallback"], _LAST["status"] = "", False, ""
     is_primary = True      # 还没遇到任何「已配置且尝试过」的通道
     tried = []
 
@@ -292,6 +302,7 @@ def push_wechat(title, body):
         if status == OK:
             _LAST["channel"] = name
             _LAST["fallback"] = not is_primary
+            _LAST["status"] = OK
             if not is_primary:
                 print(f"::warning::主通道失败，本条已由 {name} 备用通道发出，请检查主通道配置")
             return True
@@ -299,6 +310,7 @@ def push_wechat(title, body):
         if status == UNKNOWN:
             # 可能已下发，绝不重发
             _LAST["channel"] = f"{name}-unknown"
+            _LAST["status"] = UNKNOWN
             print(f"[push] {name} 结果未知，停止尝试其他通道（避免重复推送）")
             return False
 
@@ -307,6 +319,7 @@ def push_wechat(title, body):
         is_primary = False               # 从此刻起，后续通道都是备用
 
     _LAST["channel"] = ",".join(tried) if tried else "none"
+    _LAST["status"] = FAIL
     print("[push] 所有已配置通道均失败" if tried else "[push] 没有任何可用通道（所有 token 都没配）")
     return False
 
@@ -314,6 +327,16 @@ def push_wechat(title, body):
 def last_channel():
     """上一次推送实际走的通道，以及是否发生降级。"""
     return dict(_LAST)
+
+
+def last_status():
+    """上一次推送的终态：OK / FAIL / UNKNOWN（""=本次进程还没推过）。
+
+    调用方必须区分 FAIL 与 UNKNOWN：
+      - FAIL  确定没发出，可以放心重试；
+      - UNKNOWN 可能已下发，重试就会重复。调用方要么不重试，要么重试时明确标注「重发」。
+    """
+    return _LAST.get("status", "")
 
 
 def channels():
