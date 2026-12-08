@@ -1,12 +1,8 @@
 {
-  "IM": 1,
-  "IC": 1,
-  "IM_key": "2026-12-04",
-  "IC_key": "2026-12-04",
+  "IM": 0,
+  "IC": 0,
+  "IM_key": "2026-12-07",
+  "IC_key": "2026-12-07",
   "stale_alerted_date": "2026-10-18",
-  "cal_alerted_date": "2026-11-15",
-  "IM_near": "IM2612",
-  "IM_far": "IM2706",
-  "IC_near": "IC2612",
-  "IC_far": "IC2706"
+  "cal_alerted_date": "2026-11-15"
 }
