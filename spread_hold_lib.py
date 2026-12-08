@@ -42,11 +42,23 @@ def _trading_days_between(start, end):
 
 
 def contract_last_trade_day(code):
-    """由股指期货合约代码（如 IM2609）推导最后交易日：到期月第三个周五。"""
+    """由股指期货合约代码（如 IM2609）推导最后交易日：到期月第三个周五。
+
+    遇法定假日顺延至下一交易日（CFFEX 规则：第三个周五若休市则顺延），
+    与 trade_calendar.is_trade_day 共用真实日历，避免长假把到期日算错、
+    进而系统性低估「距到期交易日数」并使 roll_buf=0 退化假设被打破。
+    """
     ym = int(code[2:6]); y = 2000 + ym // 100; m = ym % 100
     d = dt.date(y, m, 1)
     offset = (4 - d.weekday()) % 7
-    return pd.Timestamp(d + dt.timedelta(days=offset + 14))
+    ltd = d + dt.timedelta(days=offset + 14)
+    try:
+        from trade_calendar import is_trade_day
+        while not is_trade_day(ltd):
+            ltd += dt.timedelta(days=1)
+    except Exception:
+        pass
+    return pd.Timestamp(ltd)
 
 
 def run_hold(panel, px, last_day, side="S_far", roll_buf=5, init_cap=250000.0,
@@ -135,10 +147,12 @@ def run_hold(panel, px, last_day, side="S_far", roll_buf=5, init_cap=250000.0,
         floating = 0.0
         if pos is not None:
             a = px.get((d, pos["nc"])); b = px.get((d, pos["fc"]))
-            if a is not None and b is not None and not pd.isna(a[1]) and not pd.isna(b[1]):
+            if a is not None and b is not None and not pd.isna(a[fi_exit]) and not pd.isna(b[fi_exit]):
                 sgn_n = 1 if pos["side"] == "S_far" else -1
-                floating = ((a[1] - pos["npx"]) * sgn_n
-                            + (b[1] - pos["fpx"]) * (-sgn_n)) * MULT * pos["lots"]
+                # 浮动盯市与平仓价口径一致（fi_exit），保证 open/open 与 close/close 的
+                # 净值曲线/最大回撤可比，而非三组都偷偷用 close 盯市。
+                floating = ((a[fi_exit] - pos["npx"]) * sgn_n
+                            + (b[fi_exit] - pos["fpx"]) * (-sgn_n)) * MULT * pos["lots"]
         equity.append((d, nav + floating))
 
     eq = pd.DataFrame(equity, columns=["date", "nav"])

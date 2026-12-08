@@ -240,19 +240,19 @@ def build_block(prod, st, td, e2, corr, label, rule_text, W, eh, sr_align, pct_a
 
 # IM: 近月-隔季 i0_i3 = 多当月(c1)+空隔季(c4), W252, 深贴水分位>=0.20
 im_st,im_td,im_eq,im_e2,im_corr,_,_,im_sr,im_pct,im_pos = run_pair('IM','i0_i3',252,0.20,require_basis=False,rb=ROLL_BUF)
-im_rule = """<b>品种</b>：中证1000股指期货（IM）｜<b>组合</b>：<b>近月-隔季 = 多当月(c1) + 空隔季(c4)</b>，1:1 锁合约，各1手<br>
+im_rule = f"""<b>品种</b>：中证1000股指期货（IM）｜<b>组合</b>：<b>近月-隔季 = 多当月(c1) + 空隔季(c4)</b>，1:1 锁合约，各1手<br>
 （说明：c1=当月合约，c4=隔季合约——即再下一个季月；本组合是网格全参数中最优的，年化/卡玛显著优于旧的远月-隔季 i1_i3。）<br>
 <b>入场</b>：spread_rel=(当月收盘−隔季收盘)/当月收盘，取滚动252日分位；当<b>分位≥0.20（深贴水）</b>时，于<b>次日开盘</b>开多当月(c1)+开空隔季(c4)。<br>
-<b>出场/换月</b>：仅当<b>当月腿距到期≤10交易日换月</b>；<b>持仓期间不因贴水变浅主动平仓</b>（吃满展期收益）。<br>
+<b>出场/换月</b>：仅当<b>当月腿距到期≤{ROLL_BUF}交易日换月</b>；<b>持仓期间不因贴水变浅主动平仓</b>（吃满展期收益）。<br>
 <b>本金50万</b>，每对保证金约24万，盯市用收盘价。结构上当月合约常年贴水指数，无需额外基差过滤。"""
 im = build_block('IM',im_st,im_td,im_e2,im_corr,'IM 近月-隔季（深贴水分位≥0.20）',im_rule,252,0.20,im_sr,im_pct,im_pos)
 
 # IC: 近月-隔季 i0_i3 = 多当月(c1)+空隔季(c4), W500, 深贴水分位>=0.40
 ic_st,ic_td,ic_eq,ic_e2,ic_corr,_,_,ic_sr,ic_pct,ic_pos = run_pair('IC','i0_i3',500,0.40,require_basis=False,rb=ROLL_BUF)
-ic_rule = """<b>品种</b>：中证500股指期货（IC）｜<b>组合</b>：<b>近月-隔季 = 多当月(c1) + 空隔季(c4)</b>，1:1 锁合约，各1手<br>
+ic_rule = f"""<b>品种</b>：中证500股指期货（IC）｜<b>组合</b>：<b>近月-隔季 = 多当月(c1) + 空隔季(c4)</b>，1:1 锁合约，各1手<br>
 （说明：c1=当月合约，c4=隔季合约；IC 整体弱于 IM，本组合为 IC 中风险收益最优区。）<br>
 <b>入场</b>：spread_rel=(当月收盘−隔季收盘)/当月收盘，取滚动500日分位；当<b>分位≥0.40（深贴水）</b>时，于<b>次日开盘</b>开多当月(c1)+开空隔季(c4)。<br>
-<b>出场/换月</b>：仅当<b>当月腿距到期≤10交易日换月</b>；<b>持仓期间不主动平仓</b>。<br>
+<b>出场/换月</b>：仅当<b>当月腿距到期≤{ROLL_BUF}交易日换月</b>；<b>持仓期间不主动平仓</b>。<br>
 <b>本金50万</b>，每对保证金约24万，盯市用收盘价。"""
 ic = build_block('IC',ic_st,ic_td,ic_e2,ic_corr,'IC 近月-隔季（深贴水分位≥0.40）',ic_rule,500,0.40,ic_sr,ic_pct,ic_pos)
 
@@ -287,10 +287,10 @@ if sig_ok:
             x['in_roll_window'] = pos_in_roll
             x['ltd'] = pos_ltd.strftime('%Y-%m-%d')
             if pos_in_roll:
-                x['action'] = f'【持仓中 · 进入换月窗口】当前持有 <b>{pos["near_c"]}/{pos["far_c"]}</b>（开仓日 {pos["entry_d"]}）；持仓合约{pos["near_c"]}距到期≤10个交易日，次日开盘平掉原两合约，换入 <b>{x["near"]}/{x["far"]}</b>。'
+                x['action'] = f'【持仓中 · 进入换月窗口】当前持有 <b>{pos["near_c"]}/{pos["far_c"]}</b>（开仓日 {pos["entry_d"]}）；持仓合约{pos["near_c"]}距到期≤{ROLL_BUF}个交易日，次日开盘平掉原两合约，换入 <b>{x["near"]}/{x["far"]}</b>。'
                 x['actionable'] = True
             else:
-                x['action'] = f'【持仓中】当前持有 <b>{pos["near_c"]}/{pos["far_c"]}</b>，开仓日 {pos["entry_d"]}，浮动盈亏 {pos["floating_pnl"]:,.0f} 元；持仓合约{pos["near_c"]}距到期还余 <b>{pos_roll_days}</b> 个交易日（>10日），继续持有。行情参考合约 {x["near"]}/{x["far"]} 是下次换月目标。'
+                x['action'] = f'【持仓中】当前持有 <b>{pos["near_c"]}/{pos["far_c"]}</b>，开仓日 {pos["entry_d"]}，浮动盈亏 {pos["floating_pnl"]:,.0f} 元；持仓合约{pos["near_c"]}距到期还余 <b>{pos_roll_days}</b> 个交易日（>{ROLL_BUF}日），继续持有。行情参考合约 {x["near"]}/{x["far"]} 是下次换月目标。'
                 x['actionable'] = False
         else:
             if x['in_roll_window']:
@@ -518,15 +518,18 @@ function tradingDaysUntil(ltdStr){
   return cnt;
 }
 function contractLtd(code){
-  // 股指期货合约最后交易日 = 合约年月的第三个周五（与 Python third_friday 一致）
+  // 股指期货合约最后交易日 = 合约年月的第三个周五，遇法定假日顺延至下一交易日。
+  // 与 Python spread_hold_lib.contract_last_trade_day 完全对齐（含 isTradeDay 顺延），
+  // 否则"第三个周五恰逢假日"时 JS 倒计时与 Python 换月判断口径分裂。
   var y = 2000 + (+code.slice(2,4));
   var m = +code.slice(4,6);
   var first = new Date(y, m-1, 1);
   var jsWd = first.getDay();                 // 0=Sun..6=Sat
   var pyWd = (jsWd + 6) % 7;                 // 转成 Python 周一=0
   var offset = ((4 - pyWd) % 7 + 7) % 7;     // JS 取模修正：保证非负（否则负周偏移一整周）
-  var thirdFri = 1 + offset + 14;
-  return '' + y + ('0'+m).slice(-2) + ('0'+thirdFri).slice(-2);
+  var d = new Date(y, m-1, 1 + offset + 14); // 第三个周五
+  for (var i=0; i<10 && !isTradeDay(ymd(d)); i++) d.setDate(d.getDate()+1);  // 假日顺延
+  return '' + y + ('0'+(d.getMonth()+1)).slice(-2) + ('0'+d.getDate()).slice(-2);
 }
 var refreshStatus = '初始化';
 function updateRefreshStatus(msg){
@@ -633,7 +636,7 @@ function renderSignal(){
       '<div class="sig-detail">'+
         '最新价：'+x.near+'=<b>'+x.near_px+'</b> ， '+x.far+'=<b>'+x.far_px+'</b><br>'+
         '价差率(贴水深度)=<b>'+(x.spread_rel*100).toFixed(2)+'%</b>（'+(x.spread_pts>0?'+':'')+x.spread_pts+'点）；当前分位=<b>'+x.pct+'</b> ｜ '+thrtxt+'<br>'+
-        '下月'+x.near+' 最后交易日=<b>'+x.ltd+'</b>，距到期 <b>'+x.roll_days+'</b> 个交易日'+(x.in_roll_window?'（已进入换月窗口≤10日）':'（未到换月窗口）')+
+        '下月'+x.near+' 最后交易日=<b>'+x.ltd+'</b>，距到期 <b>'+x.roll_days+'</b> 个交易日'+(x.in_roll_window?'（已进入换月窗口≤'+ROLL_BUF+'日）':'（未到换月窗口）')+
         '<div class="qtime">行情时间：'+x.quote_date+' '+x.quote_time+'</div>'+
       '</div></div>';
   }

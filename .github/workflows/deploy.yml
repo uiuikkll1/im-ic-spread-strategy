@@ -31,12 +31,9 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Refresh data (rebuild parquet + spread panels from akshare)
-        env:
-          TZ: 'Asia/Shanghai'
-        run: python fetch_full_data.py
-
-      - name: Build page (generate HTML from fresh data)
+      # 注意：数据刷新已由 WorkBuddy 云端自动化完成并推送 parquet；
+      # 此处只从已提交的 parquet 构建页面，不再在 GitHub 云端现拉新浪（会被 403 拒绝）。
+      - name: Build page (generate HTML from committed parquet)
         env:
           TZ: 'Asia/Shanghai'
         run: python build_reco_strategy_page.py
